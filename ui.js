@@ -143,6 +143,9 @@ const UI={
 
 /* ---------- boot: loading screen → cloud save → menu interactive → gameReady ---------- */
 (function boot(){
+  /* Register YouTube pause / resume / audio hooks FIRST, synchronously, before anything is awaited.
+     Pause and mute therefore work from the very first moment, even while the cloud save is loading. */
+  Adapter.hooks({pause:()=>Host.pause(),resume:()=>Host.resume(),audio:on=>Audio_.setYt(on)});
   UI.show('loading');
   requestAnimationFrame(()=>{try{Adapter.firstFrameReady()}catch(e){}});
   (async()=>{
@@ -150,11 +153,11 @@ const UI={
     if(!Progress.d)Progress.normalize(null);
     try{Missions.ensure()}catch(e){}
     const game=new Game();window.game=game;
-    Adapter.hooks({pause:()=>game.hostPause(),resume:()=>game.hostResume(),audio:on=>Audio_.setYt(on)});
     if(Progress.d.bestScore>0)Adapter.sendScore(Progress.d.bestScore);
     game.state='menu';game.mode='campaign';game.lvl=Levels.get(1);
     UI.menu();UI.show('menu');
-    game.last=0;game.raf=requestAnimationFrame(game.frame);
+    /* start the loop + audio only if the host has not paused us in the meantime (Host.sync checks) */
+    game.ready=true;game.last=0;Host.sync();
     requestAnimationFrame(()=>{try{Adapter.gameReady()}catch(e){}});
     if(DEV){
       const bad=Levels.validateAll();

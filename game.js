@@ -6,7 +6,7 @@
 class Game{
   constructor(){
     this.cv=$('cv');this.cx=this.cv.getContext('2d');this.pt=new Particles();
-    this.state='menu';this.mode='campaign';this.last=0;this.dec=0;this.hostPaused=false;this.raf=0;this.busy=false;
+    this.state='menu';this.mode='campaign';this.last=0;this.dec=0;this.hostPaused=false;this.raf=0;this.busy=false;this.ready=false;this.cancelInput=()=>{};
     this.lvl=Levels.get(1);this.worldSel=0;
     this.dm={d:0,t:0};this.tr=new Array(10).fill(LX[1]);
     this.hc={};this.px=LX[1];this.lane=1;this.col=0;this.pulse=0;this.shake=0;this.ready=0;this.timer=0;this.d=0;this.t=0;this.tt=0;this.td=0;
@@ -30,16 +30,26 @@ class Game{
   }
   bind(){
     let sx=0,down=false;const st=$('stage');
+    /* Hard input lock: while the host has paused the game or an ad is on screen, swallow EVERY input event
+       in the capture phase (before any button, canvas or keyboard handler can see it). Nothing responds. */
+    const LOCK=['pointerdown','pointerup','pointermove','pointercancel','mousedown','mouseup','click','dblclick','auxclick','contextmenu','touchstart','touchend','touchmove','touchcancel','wheel','keydown','keypress','keyup'];
+    for(const t of LOCK)addEventListener(t,e=>{
+      if(!Host.frozen())return;
+      try{e.stopImmediatePropagation()}catch(_){}
+      try{if(e.cancelable)e.preventDefault()}catch(_){}
+    },{capture:true,passive:false});
+    this.cancelInput=()=>{down=false};
     st.addEventListener('pointerdown',e=>{
-      if(e.target.closest('button,.scr'))return;
+      if(Host.frozen()||e.target.closest('button,.scr'))return;
       Audio_.unlock();down=true;sx=e.clientX;try{e.preventDefault()}catch(_){}
     });
     addEventListener('pointerup',e=>{
-      if(!down)return;down=false;const dx=e.clientX-sx;
+      if(!down)return;down=false;if(Host.frozen())return;const dx=e.clientX-sx;
       if(Math.abs(dx)>30)this.move(dx>0?1:-1);else this.flip();
     });
     addEventListener('pointercancel',()=>{down=false});
     addEventListener('keydown',e=>{
+      if(Host.frozen())return;
       const k=e.key;if(k==='Escape'){
         if(this.state==='paused'){this.resume()}
         else if(this.overlay&&this.overlay!=='tut'&&this.overlay!=='loading'){this.toMenu()}
@@ -53,6 +63,7 @@ class Game{
       else if(k==='p'||k==='P'){this.state==='paused'?this.resume():this.pause()}
     });
     document.addEventListener('click',e=>{
+      if(Host.frozen())return;
       const b=e.target.closest('[data-act]');if(!b||b.disabled)return;
       Audio_.unlock();Audio_.sfx('click');
       try{this.act(b.dataset.act,b.dataset.v)}catch(err){Adapter.logError();if(DEV)console.error(err)}
@@ -62,6 +73,7 @@ class Game{
   }
   /* ---------- screens / actions ---------- */
   act(a,v){
+    if(Host.frozen())return;
     const P=Progress.d;
     switch(a){
       case'play':this.start(P.unlocked,'campaign');break;
@@ -129,7 +141,7 @@ class Game{
     }finally{this.busy=false}
   }
   async nextLevel(){
-    if(this.busy)return;const n=this.lvl.n+1;if(n>MAXLV)return;
+    if(this.busy||Host.frozen())return;const n=this.lvl.n+1;if(n>MAXLV)return;
     const P=Progress.d,now=Date.now();
     const showAd=Adapter.inYT()&&n>3&&(P.winsSinceAd||0)>=2&&(now-(this.lastAdAt||0))>AD_CD;
     if(showAd){this.busy=true;this.lastAdAt=now;P.winsSinceAd=0;Progress.save();try{await Adapter.interstitial()}catch(e){}this.busy=false}
@@ -167,6 +179,7 @@ class Game{
   }
   /* ---------- run lifecycle ---------- */
   start(n,mode){
+    if(Host.frozen())return;
     this.mode=mode||'campaign';
     let lv;
     if(this.mode==='endless')lv=Levels.getEndless();
@@ -198,12 +211,12 @@ class Game{
     b.style.animation='none';void b.offsetWidth;b.style.animation='';
     Audio_.setPlaying(true);
   }
-  pause(){if(this.state==='play'||this.state==='ready'){this.prev=this.state;this.state='paused';UI.show('pause');Audio_.setPlaying(false);Progress.flush()}}
-  resume(){if(this.state==='paused'){this.state=this.prev;UI.show(null);this.last=0;Audio_.setPlaying(true)}}
-  hostPause(){if(Host.paused)return;Host.paused=true;this.hostPaused=true;if(this.raf){cancelAnimationFrame(this.raf);this.raf=0}Audio_.pauseAll();Progress.flush()}
-  hostResume(){if(!Host.paused)return;Host.paused=false;this.hostPaused=false;this.last=0;Audio_.resumeAll();if(!this.raf)this.raf=requestAnimationFrame(this.frame)}
-  flip(){if(this.state!=='play'&&this.state!=='ready')return;this.col=(this.col+1)%this.lvl.nc;this.pulse=1;Audio_.sfx('switch',this.col);this.chip()}
-  move(d){if(this.state==='play'||this.state==='ready'){if(this.lvl.mirror)d=-d;this.lane=cl(this.lane+d,0,2);Audio_.sfx('click')}}
+  pause(){if(Host.frozen())return;if(this.state==='play'||this.state==='ready'){this.prev=this.state;this.state='paused';UI.show('pause');Audio_.setPlaying(false);Progress.flush()}}
+  resume(){if(Host.frozen())return;if(this.state==='paused'){this.state=this.prev;UI.show(null);this.last=0;Audio_.setPlaying(true)}}
+  hostPause(){Host.pause()}
+  hostResume(){Host.resume()}
+  flip(){if(Host.frozen())return;if(this.state!=='play'&&this.state!=='ready')return;this.col=(this.col+1)%this.lvl.nc;this.pulse=1;Audio_.sfx('switch',this.col);this.chip()}
+  move(d){if(Host.frozen())return;if(this.state==='play'||this.state==='ready'){if(this.lvl.mirror)d=-d;this.lane=cl(this.lane+d,0,2);Audio_.sfx('click')}}
   setColor(c){this.col=c;this.pulse=1;this.chip()}
   chip(){const c=COLORS[this.col],e=$('chip');e.style.background=c.c;e.textContent=c.s+' '+c.n+(this.need?' → TAP!':'');e.classList.toggle('need',!!this.need)}
   hud(f){
@@ -353,7 +366,7 @@ class Game{
     this.hud();
   }
   frame(ts){
-    if(Host.paused)return;
+    if(Host.frozen()){this.raf=0;return}
     this.raf=requestAnimationFrame(this.frame);
     const dt=Math.min((ts-(this.last||ts))/1000,0.05);this.last=ts;
     if(this.state!=='paused')this.update(dt);

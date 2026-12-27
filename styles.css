@@ -81,3 +81,5 @@ h3{margin:0;font-size:calc(var(--u)*15);color:#0F1B3D}
 #tut,#loading{animation:none}
 #pause h2,#complete h2,#over h2{text-shadow:0 calc(var(--u)*2) 0 #fff}
 @media (max-height:420px){.scr{gap:calc(var(--u)*6);padding:calc(var(--u)*10)}}
+/* host pause (ytgame.system.onPause) or ad on screen: freeze every CSS animation/transition as well */
+html.yt-frozen *,html.yt-frozen *::before,html.yt-frozen *::after{animation-play-state:paused!important;transition:none!important}

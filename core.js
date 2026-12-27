@@ -77,7 +77,37 @@ function totalStars(P){let n=0;for(const k in P.stars)n+=P.stars[k]|0;return n}
 function todayStr(){return new Date().toISOString().slice(0,10)}
 function yesterdayStr(){return new Date(Date.now()-86400000).toISOString().slice(0,10)}
 function dayNum(day){return parseInt(String(day).replace(/-/g,''),10)||20260101}
-const Host={paused:false};
+/* Host controller: the single source of truth for "is the game frozen right now?".
+   - Host.paused : YouTube's system.onPause() is active (Test Suite Pause/Resume button, real player pause)
+   - Host.ad     : a rewarded / interstitial ad request is on screen
+   While frozen: the rAF loop is cancelled (no update, no render), the Web Audio context is suspended with
+   all gains at 0 and the music timer stopped, the save is flushed, CSS animations are paused, and every
+   pointer / mouse / touch / wheel / key event is swallowed in the capture phase before any game handler runs. */
+const Host={
+  paused:false,ad:0,_cls:'yt-frozen',
+  frozen(){return !!(this.paused||this.ad>0)},
+  _log(m){try{if(typeof console!=='undefined'&&console.info)console.info('[ColorFlipPath] '+m)}catch(e){}},
+  _clsSet(on){try{if(typeof document!=='undefined'&&document.documentElement)document.documentElement.classList.toggle(this._cls,!!on)}catch(e){}},
+  /* freeze or unfreeze the loop + audio according to the current state; never changes game progress */
+  sync(){
+    const g=(typeof window!=='undefined')?window.game:null,f=this.frozen();
+    this._clsSet(f);
+    if(f){
+      if(g){g.hostPaused=true;try{if(g.cancelInput)g.cancelInput()}catch(e){}try{if(g.raf){cancelAnimationFrame(g.raf);g.raf=0}}catch(e){}}
+      try{Audio_.pauseAll()}catch(e){}
+    }else{
+      if(g){g.hostPaused=false;g.last=0;try{if(g.ready&&!g.raf)g.raf=requestAnimationFrame(g.frame)}catch(e){}}
+      try{Audio_.resumeAll()}catch(e){}
+    }
+  },
+  /* ytgame.system.onPause */
+  pause(){if(this.paused)return;this.paused=true;this.sync();try{if(Progress.loaded)Progress.flush()}catch(e){}this._log('host pause')},
+  /* ytgame.system.onResume */
+  resume(){if(!this.paused)return;this.paused=false;this.sync();this._log('host resume')},
+  /* wrap every ad request: game audio is cut before the ad opens and restored when it closes */
+  adBegin(){this.ad++;if(this.ad===1){this.sync();this._log('ad start -> frozen')}},
+  adEnd(){if(this.ad>0)this.ad--;if(this.ad===0){this.sync();this._log('ad end -> unfrozen')}}
+};
 
 /* ---------- YouTube Playables adapter (SDK no-ops outside Playables) ---------- */
 const Adapter={
@@ -96,18 +126,33 @@ const Adapter={
     try{const y=this._yt();if(y.engagement&&y.engagement.sendScore){const p=y.engagement.sendScore({value:v});if(p&&p.catch)p.catch(()=>{})}}catch(e){}},
   async rewarded(id){
     if(!this.inYT())return true;
-    try{const y=this._yt();if(!(y.ads&&y.ads.requestRewardedAd))return false;const ok=await y.ads.requestRewardedAd(id);return ok===true}catch(e){return false}},
+    const y=this._yt();if(!(y&&y.ads&&y.ads.requestRewardedAd))return false;
+    Host.adBegin();
+    try{const ok=await y.ads.requestRewardedAd(id);return ok===true}catch(e){return false}finally{Host.adEnd()}},
   async interstitial(){
     if(!this.inYT())return false;
-    try{const y=this._yt();if(!(y.ads&&y.ads.requestInterstitialAd))return false;await y.ads.requestInterstitialAd();return true}catch(e){return false}},
+    const y=this._yt();if(!(y&&y.ads&&y.ads.requestInterstitialAd))return false;
+    Host.adBegin();
+    try{await y.ads.requestInterstitialAd();return true}catch(e){return false}finally{Host.adEnd()}},
+  /* register the YouTube lifecycle + audio hooks. Called synchronously at script load (before firstFrameReady,
+     before loadData) so pause/mute work even if the cloud save is slow or never resolves. */
+  _hooked:false,_hookTry:0,
   hooks(h){
-    try{const y=this._yt();if(!y||!y.system)return;
-      if(y.system.onPause)y.system.onPause(h.pause);
-      if(y.system.onResume)y.system.onResume(h.resume);
-      if(y.system.onAudioEnabledChange)y.system.onAudioEnabledChange(h.audio);
-      let on=true;if(typeof y.system.isAudioEnabled==='function'){try{on=!!y.system.isAudioEnabled()}catch(e){on=true}}
+    try{
+      const y=this._yt();
+      if(!y){h.audio(true);return}                       /* no SDK script: plain web / local dev */
+      if(!y.system){                                     /* SDK object exists but not ready yet: retry briefly */
+        if(this._hookTry++<100)setTimeout(()=>this.hooks(h),50);return}
+      if(this._hooked){h.audio(Audio_.ytOn);return}
+      this._hooked=true;
+      const s=y.system;
+      if(typeof s.onPause==='function')s.onPause(h.pause);
+      if(typeof s.onResume==='function')s.onResume(h.resume);
+      if(typeof s.onAudioEnabledChange==='function')s.onAudioEnabledChange(h.audio);
+      let on=true;if(typeof s.isAudioEnabled==='function'){try{on=s.isAudioEnabled()!==false}catch(e){on=true}}
       h.audio(on);
-    }catch(e){}},
+      Host._log('hooks ready (paused='+Host.paused+', audio='+on+')');
+    }catch(e){Host._log('hooks error: '+(e&&e.message||e))}},
   logError(){try{const y=this._yt();if(this.inYT()&&y.health&&y.health.logError)y.health.logError()}catch(e){}}
 };
 
@@ -194,35 +239,51 @@ const TRACKS=Array.from({length:10},(_,i)=>{
   return{root,lead,bass}});
 const Audio_={
   ctx:null,master:null,mg:null,sg:null,ytOn:true,unlocked:false,playing:false,timer:0,step:0,track:0,
+  /* audio is allowed to produce ANY sound only when: unlocked by a user gesture, YouTube audio is on,
+     the host has not paused the game, and no ad is on screen */
+  runOK(){return !!(this.unlocked&&this.ctx&&this.ytOn&&!Host.paused&&!Host.ad)},
   unlock(){
-    if(this.unlocked){try{if(this.ctx&&this.ctx.state==='suspended'&&!Host.paused)this.ctx.resume().catch(()=>{})}catch(e){}return}
+    if(this.unlocked){this.sync();return}
     try{const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;
       this.ctx=new AC();
-      this.master=this.ctx.createGain();this.master.gain.value=1;this.master.connect(this.ctx.destination);
+      this.master=this.ctx.createGain();this.master.gain.value=0;this.master.connect(this.ctx.destination);
       this.mg=this.ctx.createGain();this.mg.gain.value=0;this.mg.connect(this.master);
       this.sg=this.ctx.createGain();this.sg.gain.value=0;this.sg.connect(this.master);
       this.unlocked=true;
-      if(this.ctx.state==='suspended')this.ctx.resume().catch(()=>{});
       this.sync();
     }catch(e){this.ctx=null}},
-  musicAllowed(){return !!(this.unlocked&&this.ctx&&this.ytOn&&Progress.d&&Progress.d.audio.music&&this.playing&&!Host.paused)},
-  sfxAllowed(){return !!(this.ctx&&this.ytOn&&Progress.d&&Progress.d.audio.sfx)},
-  applyVol(){if(!this.ctx)return;try{const t=this.ctx.currentTime;this.mg.gain.setTargetAtTime(this.musicAllowed()?0.55:0,t,0.03);this.sg.gain.setTargetAtTime(this.sfxAllowed()?0.9:0,t,0.01)}catch(e){}},
-  sync(){this.applyVol();const want=this.musicAllowed();
+  musicAllowed(){return !!(this.runOK()&&Progress.d&&Progress.d.audio.music&&this.playing)},
+  sfxAllowed(){return !!(this.runOK()&&Progress.d&&Progress.d.audio.sfx)},
+  applyVol(){
+    if(!this.ctx)return;
+    try{const t=this.ctx.currentTime,on=this.runOK(),m=this.musicAllowed(),s=this.sfxAllowed();
+      const M=this.master.gain,G=this.mg.gain,S=this.sg.gain;
+      M.cancelScheduledValues(t);M.value=on?1:0;M.setValueAtTime(on?1:0,t);
+      G.cancelScheduledValues(t);if(m)G.setTargetAtTime(0.55,t,0.03);else{G.value=0;G.setTargetAtTime(0,t,0.004)}
+      S.cancelScheduledValues(t);if(s)S.setTargetAtTime(0.9,t,0.01);else{S.value=0;S.setTargetAtTime(0,t,0.004)}
+    }catch(e){}},
+  sync(){
+    const on=this.runOK();
+    if(this.ctx){
+      try{if(!on&&this.ctx.state==='running')this.ctx.suspend().catch(()=>{})}catch(e){}
+    }
+    this.applyVol();
+    if(this.ctx&&on){try{if(this.ctx.state==='suspended'||this.ctx.state==='interrupted')this.ctx.resume().catch(()=>{})}catch(e){}}
+    const want=this.musicAllowed();
     if(want&&!this.timer){this.step=0;this.timer=setInterval(()=>this.tick(),150)}
     else if(!want&&this.timer){clearInterval(this.timer);this.timer=0}},
-  pauseAll(){this.applyVol();try{if(this.ctx&&this.ctx.state==='running'&&Host.paused)this.ctx.suspend().catch(()=>{})}catch(e){}this.sync()},
-  resumeAll(){try{if(this.ctx&&this.ctx.state==='suspended'&&!Host.paused)this.ctx.resume().catch(()=>{})}catch(e){}this.sync()},
+  pauseAll(){this.sync()},
+  resumeAll(){this.sync()},
   setPlaying(b){this.playing=!!b;this.sync()},
   setTrack(i){this.track=((i|0)%TRACKS.length+TRACKS.length)%TRACKS.length},
-  setYt(on){this.ytOn=!!on;this.sync()},
+  setYt(on){on=!!on;if(this.ytOn!==on)Host._log('audio enabled='+on);this.ytOn=on;this.sync()},
   note(dest,f,d,type,v,f2,delay){
     const c=this.ctx,t=c.currentTime+(delay||0),o=c.createOscillator(),g=c.createGain();
     o.type=type;o.frequency.setValueAtTime(f,t);
     if(f2)o.frequency.exponentialRampToValueAtTime(f2,t+d);
     g.gain.setValueAtTime(0.0001,t);g.gain.exponentialRampToValueAtTime(Math.max(0.0002,v),t+0.012);g.gain.exponentialRampToValueAtTime(0.0001,t+d);
     o.connect(g);g.connect(dest);o.start(t);o.stop(t+d+0.04)},
-  tone(f,d,type,v,f2,delay){if(!this.sfxAllowed())return;try{this.note(this.sg,f,d||0.1,type||'sine',v||0.07,f2,delay||0)}catch(e){}},
+  tone(f,d,type,v,f2,delay){if(!this.sfxAllowed()||this.ctx.state!=='running')return;try{this.note(this.sg,f,d||0.1,type||'sine',v||0.07,f2,delay||0)}catch(e){}},
   sfx(n,x){const T=(...a)=>this.tone(...a);try{switch(n){
     case'switch':T(480+x*90,.08,'triangle',.08);break;
     case'pass':T(660,.08,'sine',.07);T(880,.1,'sine',.07,0,.07);break;
@@ -237,7 +298,7 @@ const Audio_={
     case'buy':T(700,.08,'triangle',.07);T(1050,.12,'triangle',.07,0,.07);break;
     case'deny':T(200,.12,'square',.05);break;
     case'click':T(440,.05,'sine',.05);break}}catch(e){}},
-  tick(){try{if(!this.ctx||!this.musicAllowed())return;const c=this.ctx,s=this.step%16,tr=TRACKS[this.track%TRACKS.length];
+  tick(){try{if(!this.ctx||!this.musicAllowed()||this.ctx.state!=='running')return;const c=this.ctx,s=this.step%16,tr=TRACKS[this.track%TRACKS.length];
     if(s%4===0)this.note(this.mg,tr.root*Math.pow(2,tr.bass[s>>2]/12),.34,'triangle',.085,0,0.03);
     const deg=tr.lead[s];
     if(deg>=0){const f=tr.root*2*Math.pow(2,deg/12);this.note(this.mg,f,.13,'sine',.05,0,0.03);if(s%2===0)this.note(this.mg,f*2,.06,'triangle',.018,0,0.03)}
